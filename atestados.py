@@ -1,9 +1,8 @@
 import streamlit as st
 import gspread
 import pandas as pd
+import base64
 from google.oauth2.service_account import Credentials
-from googleapiclient.discovery import build
-from googleapiclient.http import MediaIoBaseUpload
 from datetime import datetime, date
 from zoneinfo import ZoneInfo
 from io import BytesIO
@@ -13,7 +12,7 @@ import urllib.parse
 # CONFIGURAÇÕES
 # ──────────────────────────────────────────────
 
-WHATSAPP_NUMERO = "5542984013740"  # Substitua pelo número da SST com DDI+DDD (sem espaços ou símbolos)
+WHATSAPP_NUMERO = "5542984013740"  # Substitua pelo número da SST com DDI+DDD
 
 FILIAIS_POR_SEGMENTO = {
     "MERCADO": [
@@ -42,12 +41,12 @@ CABECALHO = [
     "segmento", "filial",
     "data_atestado", "periodo_afastamento",
     "medico_crm", "cid",
-    "arquivo_nome", "arquivo_url",
+    "arquivo_nome", "arquivo_b64", "arquivo_tipo",
     "status", "observacao_rh"
 ]
 
 # ──────────────────────────────────────────────
-# CONEXÃO GOOGLE
+# CONEXÃO GOOGLE SHEETS
 # ──────────────────────────────────────────────
 
 @st.cache_resource
@@ -64,17 +63,6 @@ def conectar_sheets():
     return aba
 
 
-@st.cache_resource
-def conectar_drive():
-    scopes = [
-        "https://www.googleapis.com/auth/drive"
-    ]
-    creds = Credentials.from_service_account_info(
-        st.secrets["gcp_service_account"], scopes=scopes
-    )
-    return build("drive", "v3", credentials=creds)
-
-
 def get_proximo_protocolo(aba):
     valores = aba.col_values(1)[1:]
     ids = [int(v) for v in valores if str(v).strip().isdigit()]
@@ -85,32 +73,8 @@ def get_proximo_protocolo(aba):
 # FUNÇÕES DE DADOS
 # ──────────────────────────────────────────────
 
-def upload_drive(arquivo_bytes, nome_arquivo, mime_type):
-    """Faz upload do arquivo no Google Drive e retorna o link público."""
-    drive = conectar_drive()
-    folder_id = st.secrets.get("drive_folder_id", None)
-
-    metadata = {"name": nome_arquivo}
-    if folder_id:
-        metadata["parents"] = [folder_id]
-
-    media = MediaIoBaseUpload(BytesIO(arquivo_bytes), mimetype=mime_type)
-    arquivo = drive.files().create(
-        body=metadata,
-        media_body=media,
-        fields="id, webViewLink"
-    ).execute()
-
-    drive.permissions().create(
-        fileId=arquivo["id"],
-        body={"type": "anyone", "role": "reader"}
-    ).execute()
-
-    return arquivo.get("webViewLink", "")
-
-
 def salvar_atestado(nome, matricula, segmento, filial, data_atestado,
-                    periodo, medico_crm, cid, arquivo_nome, arquivo_url):
+                    periodo, medico_crm, cid, arquivo_nome, arquivo_b64, arquivo_tipo):
     aba = conectar_sheets()
     protocolo = get_proximo_protocolo(aba)
     agora = datetime.now(ZoneInfo("America/Sao_Paulo")).strftime("%d/%m/%Y %H:%M")
@@ -120,7 +84,7 @@ def salvar_atestado(nome, matricula, segmento, filial, data_atestado,
         segmento, filial,
         data_atestado, periodo,
         medico_crm.strip(), cid.strip(),
-        arquivo_nome, arquivo_url,
+        arquivo_nome, arquivo_b64, arquivo_tipo,
         "SOLICITADO", ""
     ]])
     return protocolo, agora
@@ -141,12 +105,21 @@ def atualizar_status(protocolo, status, observacao):
     protocolos = aba.col_values(1)[1:]
     linhas = [i + 2 for i, v in enumerate(protocolos) if str(v).strip() == str(protocolo)]
     for linha in linhas:
-        aba.update_cell(linha, 13, status)
-        aba.update_cell(linha, 14, observacao.strip())
+        aba.update_cell(linha, 14, status)
+        aba.update_cell(linha, 15, observacao.strip())
+
+
+def gerar_link_download(arquivo_b64, arquivo_nome, arquivo_tipo):
+    """Gera link de download do arquivo a partir do base64."""
+    try:
+        href = f"data:{arquivo_tipo};base64,{arquivo_b64}"
+        return f'<a href="{href}" download="{arquivo_nome}" target="_blank">📎 Baixar {arquivo_nome}</a>'
+    except Exception:
+        return ""
 
 
 def gerar_link_whatsapp(protocolo, agora, nome, matricula, segmento,
-                         filial, data_atestado, periodo, medico_crm, cid, arquivo_url):
+                         filial, data_atestado, periodo, medico_crm, cid):
     cid_linha = f"CID: {cid}\n" if cid.strip() else ""
     matricula_linha = f"Matrícula: {matricula}\n" if matricula.strip() else ""
     msg = (
@@ -162,8 +135,8 @@ def gerar_link_whatsapp(protocolo, agora, nome, matricula, segmento,
         f"*Médico / CRM:* {medico_crm}\n"
         f"{cid_linha}"
         f"──────────────────\n"
-        f"*Arquivo:* {arquivo_url}\n"
-        f"*Enviado em:* {agora}"
+        f"*Enviado em:* {agora}\n"
+        f"⚠️ O arquivo está disponível na planilha de atestados."
     )
     encoded = urllib.parse.quote(msg)
     return f"https://wa.me/{WHATSAPP_NUMERO}?text={encoded}"
@@ -171,15 +144,7 @@ def gerar_link_whatsapp(protocolo, agora, nome, matricula, segmento,
 
 def gerar_excel(df):
     output = BytesIO()
-    df_export = df.copy()
-    df_export.columns = [
-        "Protocolo", "Data Envio", "Nome", "Matrícula",
-        "Segmento", "Filial",
-        "Data Atestado", "Período Afastamento",
-        "Médico / CRM", "CID",
-        "Arquivo Nome", "Arquivo URL",
-        "Status", "Observação RH"
-    ]
+    df_export = df.drop(columns=["arquivo_b64"], errors="ignore").copy()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         df_export.to_excel(writer, index=False, sheet_name="Atestados")
     output.seek(0)
@@ -233,7 +198,7 @@ if menu == "Enviar Atestado":
 
     st.markdown("### Arquivo do atestado")
     arquivo = st.file_uploader(
-        "Anexe o atestado (PDF ou imagem)",
+        "Anexe o atestado (PDF ou imagem — máx. 5 MB)",
         type=["pdf", "jpg", "jpeg", "png"]
     )
 
@@ -252,6 +217,8 @@ if menu == "Enviar Atestado":
             erros.append("Informe o médico e CRM.")
         if arquivo is None:
             erros.append("Anexe o arquivo do atestado.")
+        elif arquivo.size > 5 * 1024 * 1024:
+            erros.append("Arquivo muito grande. Máximo permitido: 5 MB.")
 
         if erros:
             for e in erros:
@@ -267,23 +234,25 @@ if menu == "Enviar Atestado":
                 ext = arquivo.name.split(".")[-1].lower()
                 mime = mime_map.get(ext, "application/octet-stream")
 
-                arquivo_url = upload_drive(arquivo.read(), arquivo.name, mime)
+                arquivo_bytes = arquivo.read()
+                arquivo_b64 = base64.b64encode(arquivo_bytes).decode("utf-8")
+
+                filial_final = filial if segmento != "OUTROS" else filial.strip().upper()
 
                 protocolo, agora = salvar_atestado(
-                    nome, matricula, segmento,
-                    filial if segmento != "OUTROS" else filial.strip().upper(),
+                    nome, matricula, segmento, filial_final,
                     data_atestado.strftime("%d/%m/%Y"),
                     periodo, medico_crm, cid,
-                    arquivo.name, arquivo_url
+                    arquivo.name, arquivo_b64, mime
                 )
 
             link_wa = gerar_link_whatsapp(
-                protocolo, agora, nome,
-                matricula, segmento,
-                filial if segmento != "OUTROS" else filial.strip().upper(),
-                data_atestado.strftime("%d/%m/%Y"),
-                periodo, medico_crm, cid, arquivo_url
+                protocolo, agora, nome, matricula, segmento,
+                filial_final, data_atestado.strftime("%d/%m/%Y"),
+                periodo, medico_crm, cid
             )
+
+            link_download = gerar_link_download(arquivo_b64, arquivo.name, mime)
 
             st.success(f"✅ Atestado enviado com sucesso! Protocolo **#{protocolo}**")
 
@@ -293,12 +262,12 @@ if menu == "Enviar Atestado":
                 <b>Resumo do envio</b><br><br>
                 📋 <b>Protocolo:</b> #{protocolo}<br>
                 👤 <b>Colaborador:</b> {nome}<br>
-                🏬 <b>Filial:</b> {filial if segmento != 'OUTROS' else filial.strip().upper()} — {segmento}<br>
+                🏬 <b>Filial:</b> {filial_final} — {segmento}<br>
                 📅 <b>Data do atestado:</b> {data_atestado.strftime('%d/%m/%Y')}<br>
                 ⏱️ <b>Período:</b> {periodo}<br>
                 🩺 <b>Médico / CRM:</b> {medico_crm}<br>
                 {'🔖 <b>CID:</b> ' + cid + '<br>' if cid.strip() else ''}
-                📎 <b>Arquivo:</b> <a href="{arquivo_url}" target="_blank">Visualizar no Drive</a>
+                {link_download}
                 </div>
                 """,
                 unsafe_allow_html=True
@@ -351,8 +320,10 @@ elif menu == "Área do RH / SST":
             df_f = df_f[(df_f["_data"] >= data_ini) & (df_f["_data"] <= data_fim)]
             df_f = df_f.drop(columns=["_data"])
 
+        # Exibe sem a coluna base64 (muito grande)
+        colunas_exibir = [c for c in df_f.columns if c != "arquivo_b64"]
         st.markdown(f"### Atestados ({len(df_f)} registro{'s' if len(df_f) != 1 else ''})")
-        st.dataframe(df_f, use_container_width=True, hide_index=True)
+        st.dataframe(df_f[colunas_exibir], use_container_width=True, hide_index=True)
 
         if not df_f.empty:
             excel = gerar_excel(df_f)
@@ -363,7 +334,7 @@ elif menu == "Área do RH / SST":
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             )
 
-        st.markdown("### Atualizar status")
+        st.markdown("### Visualizar / Atualizar atestado")
         if df_f.empty:
             st.info("Nenhum atestado encontrado com os filtros selecionados.")
         else:
@@ -375,8 +346,19 @@ elif menu == "Área do RH / SST":
             st.write(f"**Filial:** {linha['filial']} — {linha['segmento']}")
             st.write(f"**Período:** {linha['periodo_afastamento']}")
             st.write(f"**Status atual:** {linha['status']}")
-            if linha.get("arquivo_url"):
-                st.markdown(f"📎 [Visualizar atestado no Drive]({linha['arquivo_url']})")
+
+            # Botão para baixar o arquivo
+            if linha.get("arquivo_b64") and linha.get("arquivo_nome"):
+                try:
+                    arq_bytes = base64.b64decode(linha["arquivo_b64"])
+                    st.download_button(
+                        label=f"📎 Baixar {linha['arquivo_nome']}",
+                        data=arq_bytes,
+                        file_name=linha["arquivo_nome"],
+                        mime=linha.get("arquivo_tipo", "application/octet-stream")
+                    )
+                except Exception:
+                    st.warning("Arquivo não disponível para download.")
 
             novo_status = st.selectbox("Novo status", STATUS)
             observacao = st.text_area("Observação")
